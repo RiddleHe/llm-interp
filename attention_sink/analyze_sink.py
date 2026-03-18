@@ -4284,6 +4284,857 @@ def _fmt(v, kind):
 def _get(key, comp):
     return [float(s[key]) for s in comp]
 
+@torch.no_grad()
+def _forward_basic(model, input_ids, position_ids):
+    device = next(model.parameters()).device
+    return model(
+        input_ids=input_ids.to(device),
+        position_ids=position_ids.to(device),
+        use_cache=False,
+        output_attentions=False,
+        output_hidden_states=False,
+    )
+
+
+def _repeat_heads_to_num_heads(X, num_heads):
+    if X is None:
+        return None
+    if int(X.size(1)) == int(num_heads):
+        return X
+    num_src = int(X.size(1))
+    groups = max(1, int(num_heads) // max(1, num_src))
+    return X.repeat_interleave(groups, dim=1)
+
+
+def _to_jsonable(obj):
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    return obj
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(_to_jsonable(payload), f, indent=2, ensure_ascii=True)
+
+
+def _safe_mean(xs):
+    if not xs:
+        return 0.0
+    return float(np.mean(np.asarray(xs, dtype=np.float32)))
+
+
+def _plot_res_attn_topdim_scores(score_items, out_path, title, topk=12):
+    items = list(score_items[:int(max(1, topk))])
+    if not items:
+        return False
+
+    dims = [str(int(d)) for d, _s in items]
+    vals = [float(s) for _d, s in items]
+
+    fig, ax = plt.subplots(figsize=(10.5, 4.4))
+    xpos = np.arange(len(items), dtype=np.float32)
+    ax.bar(xpos, vals, color="#8e44ad", alpha=0.90, edgecolor="none")
+    ax.set_xticks(xpos)
+    ax.set_xticklabels(dims, rotation=45, ha="right")
+    ax.set_xlabel("d_model dim")
+    ax.set_ylabel("aggregate score")
+    ax.set_title(title)
+    ax.grid(True, axis="y", linewidth=0.3, alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _plot_res_attn_focus_traces(pre_means, attn_means, focus_dims, out_path, title):
+    layers = sorted(set(pre_means.keys()) & set(attn_means.keys()))
+    if not layers or not focus_dims:
+        return False
+
+    probe_toks = [0, 1, 8]
+    tok_colors = {0: "#e74c3c", 1: "#7f8c8d", 8: "#2980b9"}
+    n_rows = len(focus_dims)
+    fig, axes = plt.subplots(
+        n_rows, 2,
+        figsize=(13.5, max(3.8, 3.2 * n_rows)),
+        squeeze=False,
+        sharex=True,
+    )
+
+    for ridx, dim_idx in enumerate(focus_dims):
+        dim_idx = int(dim_idx)
+        for cidx, (panel_key, panel_lbl, means_map) in enumerate([
+            ("pre", "pre-attn residual", pre_means),
+            ("attn", "attn input (after input RMSNorm)", attn_means),
+        ]):
+            ax = axes[ridx, cidx]
+            vals_all = []
+            for tok_idx in probe_toks:
+                ys = []
+                for L in layers:
+                    A = np.asarray(means_map[L], dtype=np.float32)
+                    if tok_idx >= int(A.shape[0]) or dim_idx >= int(A.shape[1]):
+                        ys.append(np.nan)
+                    else:
+                        ys.append(float(A[tok_idx, dim_idx]))
+                vals_all.extend([y for y in ys if math.isfinite(y)])
+                ax.plot(
+                    layers,
+                    ys,
+                    marker="o",
+                    linewidth=1.2,
+                    color=tok_colors[int(tok_idx)],
+                    label=f"tok{tok_idx}" if ridx == 0 and cidx == 0 else None,
+                )
+            if vals_all:
+                y_lo = float(min(vals_all))
+                y_hi = float(max(vals_all))
+                y_span = max(EPS, y_hi - y_lo)
+                ax.set_ylim(y_lo - 0.12 * y_span, y_hi + 0.16 * y_span)
+            ax.axhline(0.0, color="black", linewidth=0.6, zorder=3)
+            ax.set_title(f"dim {dim_idx} | {panel_lbl}", fontsize=10)
+            ax.set_ylabel("mean activation value")
+            ax.grid(True, axis="y", linewidth=0.3, alpha=0.25)
+
+    for ax in axes[-1]:
+        ax.set_xlabel("layer")
+        ax.set_xticks(layers)
+    axes[0, 0].legend(loc="best", frameon=False, fontsize=8)
+    fig.suptitle(title, fontsize=12, y=0.995)
+    fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.97])
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _plot_res_attn_layer_head_heatmap(metric_by_layer, out_path, title, cbar_label, vmin=None, vmax=None):
+    if not metric_by_layer:
+        return False
+    layers = sorted(metric_by_layer.keys())
+    if not layers:
+        return False
+    H = len(metric_by_layer[layers[0]])
+    M = np.zeros((len(layers), H), dtype=np.float32)
+    for ridx, L in enumerate(layers):
+        row = np.asarray(metric_by_layer[L], dtype=np.float32).reshape(-1)
+        if row.size != H:
+            return False
+        M[ridx, :] = row
+
+    fig, ax = plt.subplots(figsize=(max(8.0, 0.28 * H), max(4.8, 0.24 * len(layers))))
+    im = ax.imshow(M, aspect="auto", interpolation="nearest", origin="lower", vmin=vmin, vmax=vmax)
+    ax.set_xlabel("head")
+    ax.set_ylabel("layer")
+    ax.set_title(title)
+    ax.set_xticks(list(range(H)))
+    ax.set_yticks(list(range(len(layers))))
+    ax.set_yticklabels([str(int(L)) for L in layers])
+    fig.colorbar(im, ax=ax, label=cbar_label)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _plot_res_attn_qk_alignment(summary, out_path, title):
+    layers = sorted(summary["qk_focus_cos"].keys())
+    if not layers:
+        return False
+    y = [_safe_mean(summary["qk_focus_cos"][L]) for L in layers]
+    fig, ax = plt.subplots(figsize=(10.5, 4.5))
+    ax.plot(layers, y, marker="o", color="#8e44ad", linewidth=1.5)
+    ax.axhline(0.0, color="black", linewidth=0.6, zorder=3)
+    ax.set_xlabel("layer")
+    ax.set_ylabel("mean head cosine")
+    ax.set_ylim(-1.0, 1.0)
+    ax.set_xticks(layers)
+    ax.grid(True, axis="both", linewidth=0.3, alpha=0.25)
+    ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _plot_res_attn_qkv_ratios(summary, out_path, title):
+    layers = sorted(summary["q_focus_ratio"].keys())
+    if not layers:
+        return False
+    qy = [_safe_mean(summary["q_focus_ratio"][L]) for L in layers]
+    ky = [_safe_mean(summary["k_focus_ratio"][L]) for L in layers]
+    vy = [_safe_mean(summary["v_focus_ratio"][L]) for L in layers]
+
+    fig, ax = plt.subplots(figsize=(10.8, 4.8))
+    ax.plot(layers, qy, marker="o", color="#8e44ad", linewidth=1.4, label="Q focus / full")
+    ax.plot(layers, ky, marker="o", color="#2e86de", linewidth=1.4, label="K focus / full")
+    ax.plot(layers, vy, marker="o", color="#16a085", linewidth=1.4, label="V focus / full")
+    ax.set_xlabel("layer")
+    ax.set_ylabel("mean head norm ratio")
+    ax.set_xticks(layers)
+    ax.grid(True, axis="both", linewidth=0.3, alpha=0.25)
+    ax.set_title(title)
+    ax.legend(loc="best", frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _plot_res_attn_rope(summary, out_path, title):
+    layers = sorted(summary["q_rot_cos"].keys())
+    if not layers:
+        return False
+    q_rot = [_safe_mean(summary["q_rot_cos"][L]) for L in layers]
+    k_rot = [_safe_mean(summary["k_rot_cos"][L]) for L in layers]
+    pre_align = [_safe_mean(summary["pre_align"][L]) for L in layers]
+    post_align = [_safe_mean(summary["post_align"][L]) for L in layers]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.6), squeeze=False)
+    ax0, ax1 = axes[0, 0], axes[0, 1]
+
+    ax0.plot(layers, q_rot, marker="o", color="#8e44ad", linewidth=1.4, label="Q pre/post RoPE cosine")
+    ax0.plot(layers, k_rot, marker="o", color="#2e86de", linewidth=1.4, label="K pre/post RoPE cosine")
+    ax0.set_ylim(-1.0, 1.0)
+    ax0.set_xticks(layers)
+    ax0.set_xlabel("layer")
+    ax0.set_ylabel("mean head cosine")
+    ax0.set_title("rotation size")
+    ax0.grid(True, axis="both", linewidth=0.3, alpha=0.25)
+    ax0.legend(loc="best", frameon=False, fontsize=8)
+
+    ax1.plot(layers, pre_align, marker="o", color="#7f8c8d", linewidth=1.4, label="pre-RoPE Q/K alignment")
+    ax1.plot(layers, post_align, marker="o", color="#e67e22", linewidth=1.4, label="post-RoPE Q/K alignment")
+    ax1.set_ylim(-1.0, 1.0)
+    ax1.set_xticks(layers)
+    ax1.set_xlabel("layer")
+    ax1.set_ylabel("mean head cosine")
+    ax1.set_title("sink alignment preservation")
+    ax1.grid(True, axis="both", linewidth=0.3, alpha=0.25)
+    ax1.legend(loc="best", frameon=False, fontsize=8)
+
+    fig.suptitle(title, fontsize=12, y=0.995)
+    fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.97])
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    return True
+
+
+def _collect_res_attn_input_means(model, tokenized, layer_idxs, max_tok=9):
+    cache = {}
+    handles = []
+    acc_pre = {int(L): None for L in layer_idxs}
+    acc_attn = {int(L): None for L in layer_idxs}
+    n = 0
+
+    for L in layer_idxs:
+        blk = model.model.layers[L]
+        attn = blk.self_attn
+
+        def _mk_blk_prehook(L_):
+            def _hook(_module, args, kwargs, _cache=cache):
+                entry = _cache.setdefault(int(L_), {})
+                entry["pre_attn"] = _get_hidden_from_hook_args(args, kwargs).detach().float().cpu()
+            return _hook
+
+        def _mk_attn_prehook(L_):
+            def _hook(_module, args, kwargs, _cache=cache):
+                entry = _cache.setdefault(int(L_), {})
+                entry["attn_in"] = kwargs["hidden_states"].detach().float().cpu()
+            return _hook
+
+        handles.append(blk.register_forward_pre_hook(_mk_blk_prehook(L), with_kwargs=True))
+        handles.append(attn.register_forward_pre_hook(_mk_attn_prehook(L), with_kwargs=True))
+
+    try:
+        for input_ids, base_pos in tqdm(tokenized, desc="res_attn exp1/2: collect attn inputs"):
+            if int(input_ids.shape[1]) < int(max_tok):
+                continue
+            cache.clear()
+            _ = _forward_basic(model, input_ids[:, :max_tok], base_pos[:, :max_tok])
+            ok = True
+            for L in layer_idxs:
+                entry = cache.get(int(L), {})
+                if "pre_attn" not in entry or "attn_in" not in entry:
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            for L in layer_idxs:
+                pre = cache[int(L)]["pre_attn"][0, :max_tok, :].to(dtype=torch.float32)
+                attn_in = cache[int(L)]["attn_in"][0, :max_tok, :].to(dtype=torch.float32)
+                if acc_pre[int(L)] is None:
+                    acc_pre[int(L)] = torch.zeros_like(pre)
+                    acc_attn[int(L)] = torch.zeros_like(attn_in)
+                acc_pre[int(L)] += pre
+                acc_attn[int(L)] += attn_in
+            n += 1
+    finally:
+        for h in handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+
+    if n == 0:
+        return None
+
+    pre_means = {}
+    attn_means = {}
+    for L in layer_idxs:
+        pre_means[int(L)] = (acc_pre[int(L)] / float(n)).detach().cpu().numpy().astype(np.float32)
+        attn_means[int(L)] = (acc_attn[int(L)] / float(n)).detach().cpu().numpy().astype(np.float32)
+    return {"n": int(n), "pre_means": pre_means, "attn_means": attn_means}
+
+
+def _auto_select_res_attn_focus_dims(attn_means, topn=2, min_rel_to_top1=0.20):
+    score_map = {}
+    per_layer_ranked = {}
+
+    layers = sorted(attn_means.keys())
+    A_all = []
+    for L in layers:
+        A = np.asarray(attn_means[L], dtype=np.float32)
+        A_all.append(A)
+        ranked = _filter_ranked_act_outliers_by_top1(
+            A,
+            _rank_act_outlier_dims(A, mult_global=50.0, mult_dim=5.0),
+            min_rel_to_top1,
+        )
+        ranked = [int(d) for d in ranked[:8]]
+        per_layer_ranked[int(L)] = ranked
+        if A.shape[0] < 2:
+            continue
+        tok0_abs = np.abs(A[0, :])
+        other_abs = np.mean(np.abs(A[1:, :]), axis=0) + EPS
+        for ridx, d in enumerate(ranked):
+            gain = float(tok0_abs[int(d)] / other_abs[int(d)])
+            score_map[int(d)] = float(score_map.get(int(d), 0.0) + gain / float(ridx + 1))
+
+    if not score_map and A_all:
+        A_avg = np.mean(np.stack(A_all, axis=0), axis=0)
+        ranked = _filter_ranked_act_outliers_by_top1(
+            A_avg,
+            _rank_act_outlier_dims(A_avg, mult_global=50.0, mult_dim=5.0),
+            min_rel_to_top1,
+        )
+        for ridx, d in enumerate(ranked[:8]):
+            score_map[int(d)] = 1.0 / float(ridx + 1)
+
+    ranked_items = sorted(score_map.items(), key=lambda kv: -float(kv[1]))
+    focus_dims = [int(d) for d, _score in ranked_items[:int(max(1, topn))]]
+    return {
+        "focus_dims": focus_dims,
+        "score_items": ranked_items,
+        "per_layer_ranked": per_layer_ranked,
+    }
+
+
+def _collect_res_attn_focus_summary(
+    model,
+    tokenized,
+    layer_idxs,
+    focus_dims,
+    max_tok=9,
+    query_token_min=4,
+):
+    if not focus_dims:
+        return None
+
+    cache = {}
+    handles = []
+    num_heads = int(model.config.num_attention_heads)
+    num_kv = int(model.config.num_key_value_heads)
+    head_dim = int(model.config.head_dim)
+
+    def _zeros_input():
+        return np.zeros((len(focus_dims), 3), dtype=np.float64)
+
+    input_pre_sum = {int(L): _zeros_input() for L in layer_idxs}
+    input_attn_sum = {int(L): _zeros_input() for L in layer_idxs}
+    q_focus_ratio_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    k_focus_ratio_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    v_focus_ratio_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    qk_focus_cos_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    q_rot_cos_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    k_rot_cos_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    pre_align_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    post_align_sum = {int(L): np.zeros((num_heads,), dtype=np.float64) for L in layer_idxs}
+    n = 0
+
+    for L in layer_idxs:
+        blk = model.model.layers[L]
+        attn = blk.self_attn
+
+        def _mk_blk_prehook(L_):
+            def _hook(_module, args, kwargs, _cache=cache):
+                entry = _cache.setdefault(int(L_), {})
+                entry["pre_attn"] = _get_hidden_from_hook_args(args, kwargs).detach().float().cpu()
+            return _hook
+
+        def _mk_attn_prehook(L_, attn_layer):
+            def _hook(_module, args, kwargs, _cache=cache):
+                hidden_states = kwargs["hidden_states"]
+                cos, sin = kwargs["position_embeddings"]
+                B, S, _D = hidden_states.shape
+                Wq_focus = attn_layer.q_proj.weight[:, focus_dims].to(device=hidden_states.device, dtype=hidden_states.dtype)
+                Wk_focus = attn_layer.k_proj.weight[:, focus_dims].to(device=hidden_states.device, dtype=hidden_states.dtype)
+                Wv_focus = attn_layer.v_proj.weight[:, focus_dims].to(device=hidden_states.device, dtype=hidden_states.dtype)
+                x_focus = hidden_states[:, :, focus_dims]
+
+                q_raw_full = attn_layer.q_proj(hidden_states).view(B, S, num_heads, head_dim)
+                k_raw_full = attn_layer.k_proj(hidden_states).view(B, S, num_kv, head_dim)
+                v_raw_full = attn_layer.v_proj(hidden_states).view(B, S, num_kv, head_dim)
+
+                q_raw_focus = torch.einsum("bsm,om->bso", x_focus, Wq_focus).view(B, S, num_heads, head_dim)
+                k_raw_focus = torch.einsum("bsm,om->bso", x_focus, Wk_focus).view(B, S, num_kv, head_dim)
+                v_raw_focus = torch.einsum("bsm,om->bso", x_focus, Wv_focus).view(B, S, num_kv, head_dim)
+
+                q_pre = attn_layer.q_norm(q_raw_full).transpose(1, 2).contiguous()
+                k_pre = attn_layer.k_norm(k_raw_full).transpose(1, 2).contiguous()
+
+                q_post, k_post = None, None
+                q_post, k_post = q_pre.clone(), k_pre.clone()
+                from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
+                q_post, k_post = apply_rotary_pos_emb(q_post, k_post, cos, sin)
+
+                q_raw_full = q_raw_full.transpose(1, 2).contiguous()
+                k_raw_full = k_raw_full.transpose(1, 2).contiguous()
+                v_raw_full = v_raw_full.transpose(1, 2).contiguous()
+                q_raw_focus = q_raw_focus.transpose(1, 2).contiguous()
+                k_raw_focus = k_raw_focus.transpose(1, 2).contiguous()
+                v_raw_focus = v_raw_focus.transpose(1, 2).contiguous()
+
+                k_raw_full = _repeat_heads_to_num_heads(k_raw_full, num_heads)
+                v_raw_full = _repeat_heads_to_num_heads(v_raw_full, num_heads)
+                k_raw_focus = _repeat_heads_to_num_heads(k_raw_focus, num_heads)
+                v_raw_focus = _repeat_heads_to_num_heads(v_raw_focus, num_heads)
+                k_pre = _repeat_heads_to_num_heads(k_pre, num_heads)
+                k_post = _repeat_heads_to_num_heads(k_post, num_heads)
+
+                entry = _cache.setdefault(int(L_), {})
+                entry["attn_in"] = hidden_states.detach().float().cpu()
+                entry["q_raw_full"] = q_raw_full.detach().float().cpu()
+                entry["k_raw_full"] = k_raw_full.detach().float().cpu()
+                entry["v_raw_full"] = v_raw_full.detach().float().cpu()
+                entry["q_raw_focus"] = q_raw_focus.detach().float().cpu()
+                entry["k_raw_focus"] = k_raw_focus.detach().float().cpu()
+                entry["v_raw_focus"] = v_raw_focus.detach().float().cpu()
+                entry["q_pre"] = q_pre.detach().float().cpu()
+                entry["k_pre"] = k_pre.detach().float().cpu()
+                entry["q_post"] = q_post.detach().float().cpu()
+                entry["k_post"] = k_post.detach().float().cpu()
+            return _hook
+
+        handles.append(blk.register_forward_pre_hook(_mk_blk_prehook(L), with_kwargs=True))
+        handles.append(attn.register_forward_pre_hook(_mk_attn_prehook(L, attn), with_kwargs=True))
+
+    try:
+        for input_ids, base_pos in tqdm(tokenized, desc="res_attn exp3/4/5: collect qkv/rope"):
+            if int(input_ids.shape[1]) < int(max_tok):
+                continue
+            cache.clear()
+            _ = _forward_basic(model, input_ids[:, :max_tok], base_pos[:, :max_tok])
+
+            ok = True
+            for L in layer_idxs:
+                entry = cache.get(int(L), {})
+                need = [
+                    "pre_attn", "attn_in",
+                    "q_raw_full", "k_raw_full", "v_raw_full",
+                    "q_raw_focus", "k_raw_focus", "v_raw_focus",
+                    "q_pre", "k_pre", "q_post", "k_post",
+                ]
+                if not all(k in entry for k in need):
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            for L in layer_idxs:
+                entry = cache[int(L)]
+                pre = entry["pre_attn"][0, :max_tok, :].to(dtype=torch.float32)
+                attn_in = entry["attn_in"][0, :max_tok, :].to(dtype=torch.float32)
+                q_full = entry["q_raw_full"][0, :, :max_tok, :].to(dtype=torch.float32)
+                k_full = entry["k_raw_full"][0, :, :max_tok, :].to(dtype=torch.float32)
+                v_full = entry["v_raw_full"][0, :, :max_tok, :].to(dtype=torch.float32)
+                q_focus = entry["q_raw_focus"][0, :, :max_tok, :].to(dtype=torch.float32)
+                k_focus = entry["k_raw_focus"][0, :, :max_tok, :].to(dtype=torch.float32)
+                v_focus = entry["v_raw_focus"][0, :, :max_tok, :].to(dtype=torch.float32)
+                q_pre = entry["q_pre"][0, :, :max_tok, :].to(dtype=torch.float32)
+                k_pre = entry["k_pre"][0, :, :max_tok, :].to(dtype=torch.float32)
+                q_post = entry["q_post"][0, :, :max_tok, :].to(dtype=torch.float32)
+                k_post = entry["k_post"][0, :, :max_tok, :].to(dtype=torch.float32)
+
+                probe_map = [0, 1, 8]
+                for didx, d in enumerate(focus_dims):
+                    d = int(d)
+                    for tidx, tok_idx in enumerate(probe_map):
+                        if tok_idx >= int(pre.size(0)):
+                            continue
+                        input_pre_sum[int(L)][didx, tidx] += float(pre[tok_idx, d].item())
+                        input_attn_sum[int(L)][didx, tidx] += float(attn_in[tok_idx, d].item())
+
+                query_positions = [int(q) for q in range(int(query_token_min), int(max_tok))]
+                query_positions = [q for q in query_positions if q < int(max_tok)]
+                if not query_positions:
+                    query_positions = [int(max_tok) - 1]
+
+                q_focus_norm = []
+                q_full_norm = []
+                q_focus_cos = []
+                q_rot = []
+                pre_align = []
+                post_align = []
+                for qpos in query_positions:
+                    q_focus_vec = q_focus[:, qpos, :]
+                    q_full_vec = q_full[:, qpos, :]
+                    k_focus_vec = k_focus[:, 0, :]
+                    q_pre_vec = q_pre[:, qpos, :]
+                    q_post_vec = q_post[:, qpos, :]
+                    k_pre_vec0 = k_pre[:, 0, :]
+                    k_post_vec0 = k_post[:, 0, :]
+
+                    q_focus_norm.append(q_focus_vec.norm(dim=1))
+                    q_full_norm.append(q_full_vec.norm(dim=1))
+                    q_focus_cos.append(F.cosine_similarity(q_focus_vec, k_focus_vec, dim=1))
+                    q_rot.append(F.cosine_similarity(q_pre_vec, q_post_vec, dim=1))
+                    pre_align.append(F.cosine_similarity(q_pre_vec, k_pre_vec0, dim=1))
+                    post_align.append(F.cosine_similarity(q_post_vec, k_post_vec0, dim=1))
+
+                q_focus_ratio_sum[int(L)] += torch.stack(q_focus_norm, dim=0).mean(dim=0).div(
+                    torch.stack(q_full_norm, dim=0).mean(dim=0).clamp_min(EPS)
+                ).detach().cpu().numpy()
+                qk_focus_cos_sum[int(L)] += torch.stack(q_focus_cos, dim=0).mean(dim=0).detach().cpu().numpy()
+                q_rot_cos_sum[int(L)] += torch.stack(q_rot, dim=0).mean(dim=0).detach().cpu().numpy()
+                pre_align_sum[int(L)] += torch.stack(pre_align, dim=0).mean(dim=0).detach().cpu().numpy()
+                post_align_sum[int(L)] += torch.stack(post_align, dim=0).mean(dim=0).detach().cpu().numpy()
+
+                k_focus_ratio_sum[int(L)] += k_focus[:, 0, :].norm(dim=1).div(
+                    k_full[:, 0, :].norm(dim=1).clamp_min(EPS)
+                ).detach().cpu().numpy()
+                v_focus_ratio_sum[int(L)] += v_focus[:, 0, :].norm(dim=1).div(
+                    v_full[:, 0, :].norm(dim=1).clamp_min(EPS)
+                ).detach().cpu().numpy()
+                k_rot_cos_sum[int(L)] += F.cosine_similarity(
+                    k_pre[:, 0, :], k_post[:, 0, :], dim=1
+                ).detach().cpu().numpy()
+
+            n += 1
+    finally:
+        for h in handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+
+    if n == 0:
+        return None
+
+    summary = {
+        "n": int(n),
+        "focus_dims": [int(d) for d in focus_dims],
+        "input_pre": {},
+        "input_attn": {},
+        "q_focus_ratio": {},
+        "k_focus_ratio": {},
+        "v_focus_ratio": {},
+        "qk_focus_cos": {},
+        "q_rot_cos": {},
+        "k_rot_cos": {},
+        "pre_align": {},
+        "post_align": {},
+    }
+    for L in layer_idxs:
+        summary["input_pre"][int(L)] = (input_pre_sum[int(L)] / float(n)).tolist()
+        summary["input_attn"][int(L)] = (input_attn_sum[int(L)] / float(n)).tolist()
+        summary["q_focus_ratio"][int(L)] = (q_focus_ratio_sum[int(L)] / float(n)).tolist()
+        summary["k_focus_ratio"][int(L)] = (k_focus_ratio_sum[int(L)] / float(n)).tolist()
+        summary["v_focus_ratio"][int(L)] = (v_focus_ratio_sum[int(L)] / float(n)).tolist()
+        summary["qk_focus_cos"][int(L)] = (qk_focus_cos_sum[int(L)] / float(n)).tolist()
+        summary["q_rot_cos"][int(L)] = (q_rot_cos_sum[int(L)] / float(n)).tolist()
+        summary["k_rot_cos"][int(L)] = (k_rot_cos_sum[int(L)] / float(n)).tolist()
+        summary["pre_align"][int(L)] = (pre_align_sum[int(L)] / float(n)).tolist()
+        summary["post_align"][int(L)] = (post_align_sum[int(L)] / float(n)).tolist()
+    return summary
+
+
+def _select_best_res_attn_layers(summary, topk=2):
+    items = []
+    for L, vals in summary["qk_focus_cos"].items():
+        items.append((int(L), _safe_mean(vals)))
+    items = sorted(items, key=lambda kv: -float(kv[1]))
+    return [int(L) for L, _score in items[:int(max(1, topk))]]
+
+
+def _install_res_attn_proj_ablation_hooks(
+    model,
+    layer_idxs,
+    focus_dims,
+    mode,
+    q_token_min=4,
+    kv_token_idx=0,
+):
+    handles = []
+    dims = [int(d) for d in focus_dims]
+    proj_name = {"q": "q_proj", "k": "k_proj", "v": "v_proj"}[str(mode)]
+
+    for L in layer_idxs:
+        attn = model.model.layers[int(L)].self_attn
+        proj = getattr(attn, proj_name)
+
+        def _mk_hook(_mode):
+            def _hook(_module, args):
+                x = args[0]
+                x2 = x.clone()
+                S = int(x2.size(1))
+                if _mode == "q":
+                    start = max(0, min(int(q_token_min), S))
+                    if start < S:
+                        x2[:, start:, dims] = 0.0
+                else:
+                    if 0 <= int(kv_token_idx) < S:
+                        x2[:, int(kv_token_idx), dims] = 0.0
+                return (x2,)
+            return _hook
+
+        handles.append(proj.register_forward_pre_hook(_mk_hook(str(mode))))
+    return handles
+
+
+def _resolve_res_attn_layer_idxs(model, args):
+    if args.res_attn_layers:
+        return [int(L) for L in args.res_attn_layers]
+    return list(range(int(model.config.num_hidden_layers)))
+
+
+def _resolve_res_attn_focus_dims(model, tokenized, args, layer_idxs):
+    if args.res_attn_focus_dims:
+        return {
+            "focus_dims": [int(d) for d in args.res_attn_focus_dims],
+            "input_pack": None,
+            "dim_pack": None,
+        }
+    input_pack = _collect_res_attn_input_means(
+        model,
+        tokenized,
+        layer_idxs,
+        max_tok=int(args.res_attn_max_tok),
+    )
+    if input_pack is None:
+        raise RuntimeError("Failed to collect attention inputs for auto focus-dim selection.")
+    dim_pack = _auto_select_res_attn_focus_dims(
+        input_pack["attn_means"],
+        topn=int(args.res_attn_top_dims),
+        min_rel_to_top1=float(args.res_attn_min_rel_to_top1),
+    )
+    return {
+        "focus_dims": [int(d) for d in dim_pack["focus_dims"]],
+        "input_pack": input_pack,
+        "dim_pack": dim_pack,
+    }
+
+
+def _run_res_attn_exp1(model, tokenized, args):
+    layer_idxs = _resolve_res_attn_layer_idxs(model, args)
+    input_pack = _collect_res_attn_input_means(
+        model,
+        tokenized,
+        layer_idxs,
+        max_tok=int(args.res_attn_max_tok),
+    )
+    if input_pack is None:
+        raise RuntimeError("res_attn exp1: failed to collect attention inputs")
+    dim_pack = _auto_select_res_attn_focus_dims(
+        input_pack["attn_means"],
+        topn=int(args.res_attn_top_dims),
+        min_rel_to_top1=float(args.res_attn_min_rel_to_top1),
+    )
+    focus_dims = [int(d) for d in dim_pack["focus_dims"]]
+    _write_json(
+        os.path.join(args.outdir, "focus_dims.json"),
+        {
+            "n": int(input_pack["n"]),
+            "focus_dims": focus_dims,
+            "score_items": dim_pack["score_items"],
+            "per_layer_ranked": dim_pack["per_layer_ranked"],
+        },
+    )
+    _plot_res_attn_topdim_scores(
+        dim_pack["score_items"],
+        os.path.join(args.outdir, "focus_dim_scores.png"),
+        title=f"res_attn exp1: aggregate top dims (N={input_pack['n']})",
+        topk=12,
+    )
+    return {"focus_dims": focus_dims, "n": int(input_pack["n"])}
+
+
+def _run_res_attn_exp2(model, tokenized, args):
+    layer_idxs = _resolve_res_attn_layer_idxs(model, args)
+    input_pack = _collect_res_attn_input_means(
+        model,
+        tokenized,
+        layer_idxs,
+        max_tok=int(args.res_attn_max_tok),
+    )
+    if input_pack is None:
+        raise RuntimeError("res_attn exp2: failed to collect attention inputs")
+    resolved = _resolve_res_attn_focus_dims(model, tokenized, args, layer_idxs)
+    focus_dims = resolved["focus_dims"]
+    _plot_res_attn_focus_traces(
+        input_pack["pre_means"],
+        input_pack["attn_means"],
+        focus_dims,
+        os.path.join(args.outdir, "attn_input_focus_traces.png"),
+        title=f"res_attn exp2: focus dims through attention input (N={input_pack['n']})",
+    )
+    _write_json(
+        os.path.join(args.outdir, "attn_input_means.json"),
+        {
+            "n": int(input_pack["n"]),
+            "focus_dims": focus_dims,
+            "pre_means": input_pack["pre_means"],
+            "attn_means": input_pack["attn_means"],
+        },
+    )
+    return {"focus_dims": focus_dims, "n": int(input_pack["n"])}
+
+
+def _run_res_attn_exp345(model, tokenized, args):
+    layer_idxs = _resolve_res_attn_layer_idxs(model, args)
+    resolved = _resolve_res_attn_focus_dims(model, tokenized, args, layer_idxs)
+    focus_dims = resolved["focus_dims"]
+    summary = _collect_res_attn_focus_summary(
+        model,
+        tokenized,
+        layer_idxs,
+        focus_dims,
+        max_tok=int(args.res_attn_max_tok),
+        query_token_min=int(args.res_attn_query_token_min),
+    )
+    if summary is None:
+        raise RuntimeError("res_attn exp3/4/5: failed to collect qkv/rope summary")
+    return focus_dims, summary
+
+
+def _run_res_attn_exp3(model, tokenized, args):
+    focus_dims, summary = _run_res_attn_exp345(model, tokenized, args)
+    _write_json(os.path.join(args.outdir, "qk_summary.json"), summary)
+    _plot_res_attn_qk_alignment(
+        summary,
+        os.path.join(args.outdir, "qk_focus_alignment.png"),
+        title=f"res_attn exp3: Q/K focus alignment (dims={focus_dims})",
+    )
+    _plot_res_attn_layer_head_heatmap(
+        summary["qk_focus_cos"],
+        os.path.join(args.outdir, "qk_focus_alignment_heatmap.png"),
+        title="res_attn exp3: Q/K focus alignment by layer/head",
+        cbar_label="cos(q_focus, k_focus)",
+        vmin=-1.0,
+        vmax=1.0,
+    )
+    return {"focus_dims": focus_dims, "n": int(summary["n"])}
+
+
+def _run_res_attn_exp4(model, tokenized, args):
+    focus_dims, summary = _run_res_attn_exp345(model, tokenized, args)
+    _plot_res_attn_qkv_ratios(
+        summary,
+        os.path.join(args.outdir, "qkv_focus_ratio.png"),
+        title=f"res_attn exp4: focus-signal strength in Q/K/V (dims={focus_dims})",
+    )
+    _plot_res_attn_layer_head_heatmap(
+        summary["v_focus_ratio"],
+        os.path.join(args.outdir, "v_focus_ratio_heatmap.png"),
+        title="res_attn exp4: V focus/full ratio by layer/head",
+        cbar_label="||V_focus|| / ||V_full||",
+    )
+    _write_json(os.path.join(args.outdir, "v_content_summary.json"), summary)
+    return {"focus_dims": focus_dims, "n": int(summary["n"])}
+
+
+def _run_res_attn_exp5(model, tokenized, args):
+    focus_dims, summary = _run_res_attn_exp345(model, tokenized, args)
+    _plot_res_attn_rope(
+        summary,
+        os.path.join(args.outdir, "rope_rotation_and_alignment.png"),
+        title=f"res_attn exp5: RoPE rotation and alignment preservation (dims={focus_dims})",
+    )
+    delta_align = {
+        int(L): (
+            np.asarray(summary["post_align"][L], dtype=np.float32) -
+            np.asarray(summary["pre_align"][L], dtype=np.float32)
+        ).tolist()
+        for L in summary["pre_align"]
+    }
+    _plot_res_attn_layer_head_heatmap(
+        delta_align,
+        os.path.join(args.outdir, "rope_alignment_delta_heatmap.png"),
+        title="res_attn exp5: post-RoPE alignment minus pre-RoPE alignment",
+        cbar_label="delta cosine",
+        vmin=-1.0,
+        vmax=1.0,
+    )
+    _write_json(os.path.join(args.outdir, "rope_summary.json"), summary)
+    return {"focus_dims": focus_dims, "n": int(summary["n"])}
+
+
+def _run_res_attn_exp6(model, tokenized, args):
+    layer_idxs = _resolve_res_attn_layer_idxs(model, args)
+    focus_dims, summary = _run_res_attn_exp345(model, tokenized, args)
+    if args.res_attn_ablate_layers:
+        best_layers = [int(L) for L in args.res_attn_ablate_layers]
+    else:
+        best_layers = _select_best_res_attn_layers(summary, topk=int(args.res_attn_best_layers))
+
+    baseline = sorted(_scan_sink_attention_only(model, tokenized, layer_idxs), key=lambda x: x["layer"])
+    series = [("baseline", baseline)]
+    ablation_payload = {
+        "focus_dims": focus_dims,
+        "best_layers": best_layers,
+        "baseline": baseline,
+        "series": {},
+    }
+    for mode, label in [("q", "Q focus ablated"), ("k", "K focus ablated"), ("v", "V focus ablated")]:
+        handles = _install_res_attn_proj_ablation_hooks(
+            model,
+            best_layers,
+            focus_dims,
+            mode=mode,
+            q_token_min=int(args.res_attn_query_token_min),
+            kv_token_idx=0,
+        )
+        try:
+            stats = sorted(_scan_sink_attention_only(model, tokenized, layer_idxs), key=lambda x: x["layer"])
+        finally:
+            for h in handles:
+                try:
+                    h.remove()
+                except Exception:
+                    pass
+        series.append((label, stats))
+        ablation_payload["series"][str(mode)] = stats
+
+    _plot_progression_multi(
+        series,
+        args.outdir,
+        key="sink_attn",
+        ylabel="Attn(Q[q>=4] -> K[0])",
+        title=f"res_attn exp6: Q/K/V-only focus ablation (dims={focus_dims}, layers={best_layers})",
+        fname="sink_attn_ablation.png",
+        mode="prob",
+    )
+    _write_json(os.path.join(args.outdir, "ablation_summary.json"), ablation_payload)
+    return {"focus_dims": focus_dims, "best_layers": best_layers, "n": int(summary["n"])}
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="Qwen/Qwen3-8B")
@@ -4338,6 +5189,22 @@ def main():
     # attention recalculation ablation
     p.add_argument("--recalculate-attn", type=int, nargs="+", default=None,
                    help="Ablate specified attn layers to self-attend only, then compare gate selectivity.")
+    # res_attn experiments
+    p.add_argument(
+        "--res-attn-exp",
+        choices=["1", "2", "3", "4", "5", "6"],
+        default=None,
+        help="Run a single attention-side sink experiment: 1=focus dims, 2=attn input trace, 3=QK readout, 4=V content, 5=RoPE, 6=Q/K/V ablation.",
+    )
+    p.add_argument("--res-attn-layers", type=int, nargs="+", default=None, help="Optional subset of layers for a res_attn experiment.")
+    p.add_argument("--res-attn-max-tok", type=int, default=9, help="Sequence length used by res_attn experiments.")
+    p.add_argument("--res-attn-max-prompts", type=int, default=None, help="Optional prompt cap for faster res_attn runs.")
+    p.add_argument("--res-attn-focus-dims", type=int, nargs="+", default=None, help="Manually specify focus d_model dims.")
+    p.add_argument("--res-attn-top-dims", type=int, default=2, help="How many focus dims to keep when auto-selecting.")
+    p.add_argument("--res-attn-min-rel-to-top1", type=float, default=0.20, help="Keep auto-selected outlier dims above this relative threshold.")
+    p.add_argument("--res-attn-query-token-min", type=int, default=4, help="First query token index used in attention-side averages.")
+    p.add_argument("--res-attn-best-layers", type=int, default=2, help="Number of strongest Q/K alignment layers to ablate in experiment 6.")
+    p.add_argument("--res-attn-ablate-layers", type=int, nargs="+", default=None, help="Override auto-selected ablation layers for experiment 6.")
     # output
     p.add_argument("--outdir", default="results")
     args = p.parse_args()
@@ -4346,6 +5213,8 @@ def main():
     tok, model = load_model(args.model, args.device, args.dtype, random_init=args.random_init)
 
     prompts = _load_prompts_from_file(args.prompt_file)
+    if args.res_attn_max_prompts is not None:
+        prompts = prompts[:int(max(0, args.res_attn_max_prompts))]
 
     tokenized = []
     for text in prompts:
@@ -4360,6 +5229,32 @@ def main():
     print(f"[Tokenized] Tokens[0, 0] text is {tok.decode(tokenized[0][0][0, 0])}")
 
     os.makedirs(args.outdir, exist_ok=True)
+
+    if args.res_attn_exp:
+        if args.res_attn_exp == "1":
+            result = _run_res_attn_exp1(model, tokenized, args)
+            print(f"[res_attn exp1] focus_dims={result['focus_dims']} N={result['n']}")
+            return
+        if args.res_attn_exp == "2":
+            result = _run_res_attn_exp2(model, tokenized, args)
+            print(f"[res_attn exp2] focus_dims={result['focus_dims']} N={result['n']}")
+            return
+        if args.res_attn_exp == "3":
+            result = _run_res_attn_exp3(model, tokenized, args)
+            print(f"[res_attn exp3] focus_dims={result['focus_dims']} N={result['n']}")
+            return
+        if args.res_attn_exp == "4":
+            result = _run_res_attn_exp4(model, tokenized, args)
+            print(f"[res_attn exp4] focus_dims={result['focus_dims']} N={result['n']}")
+            return
+        if args.res_attn_exp == "5":
+            result = _run_res_attn_exp5(model, tokenized, args)
+            print(f"[res_attn exp5] focus_dims={result['focus_dims']} N={result['n']}")
+            return
+        if args.res_attn_exp == "6":
+            result = _run_res_attn_exp6(model, tokenized, args)
+            print(f"[res_attn exp6] focus_dims={result['focus_dims']} best_layers={result['best_layers']} N={result['n']}")
+            return
 
     if args.plot_activations:
         kind, Lp = _parse_plot_activations_spec(args.plot_activations)
